@@ -95,9 +95,16 @@ integration owes them and none of them is provider-specific:
 ## Errors
 
 A non-2xx answer is a `*csc.Error` with the HTTP status and the specification's `error` /
-`error_description` members when the body is JSON; a body that is not JSON keeps its bytes. Errors
-never carry the client secret, a token or an authorization code. `ErrNoAccessToken` and
-`ErrSignatureCount` name the two answers that are 2xx and still wrong.
+`error_description` members when the body is JSON; `Body` keeps the answer's bytes. Errors never
+carry the client secret, a token or an authorization code.
+
+Other sentinels name answers that are wrong in other ways. `ErrNoRequestURI`, `ErrNoAccessToken` and
+`ErrSignatureCount` are answers that are 2xx and still wrong. `ErrNotJSON` is a 2xx answer that is
+not the expected JSON (a proxy's HTML page, or an empty body where there is nothing else to report).
+`ErrAnswerTooLong` is an answer past the 8 MiB the client reads. An `ErrNoRequestURI`, `ErrNotJSON`
+or `ErrAnswerTooLong` error is also a `*csc.Error`, with the status the service answered and its
+answer in `Body` (cut at the limit when too long); the text does not include the answer. A 2xx
+answer to `oauth2/token` may hold a token, so it is never kept in an error.
 
 ## Scope / non-goals
 
