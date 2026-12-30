@@ -25,7 +25,7 @@
 // The flow a caller runs, in the specification's order:
 //
 //	pkce, _ := csc.NewPKCE()
-//	par, _ := c.PushedAuthorize(ctx, csc.AuthorizationRequest{...})   // or AuthorizeURL for the classic entry
+//	par, _ := c.PushedAuthorize(ctx, csc.AuthorizationRequest{...})   // or AuthorizeURLClassic for the classic entry
 //	// send the user to c.AuthorizeURL(par); receive code + state on the redirect URI
 //	tok, _ := c.Token(ctx, code, redirectURI, pkce.Verifier)
 //	cred, _ := c.CredentialsInfo(ctx, tok.AccessToken, csc.CredentialsInfoRequest{CredentialID: tok.CredentialID})
@@ -35,7 +35,7 @@
 //	err = csc.VerifySignature(cert, algo, csc.OIDSHA384, hash, value) // before the value is embedded
 //
 // Nothing here logs, stores or prints a client secret, an access token or an
-// authorization code; errors carry the service's error body and status, never the
+// authorization code; errors carry the service's answer and status, never the
 // request that produced them.
 package csc
 
@@ -118,7 +118,7 @@ var Specification = Profile{
 // Client speaks CSC API v2 to one remote service.
 type Client struct {
 	// BaseURI is the remote service base URI; the specification says it ends with
-	// "/csc/v2" ([CSC API §7.2]). No trailing slash.
+	// "/csc/v2" ([CSC API §7.2]). Trailing slashes are ignored.
 	BaseURI string
 	// OAuthBase is the base of the OAuth 2.0 endpoints when the service publishes
 	// them elsewhere (info.oauth2, [CSC API §7.2] / [CSC API §11.1]). Empty means BaseURI.
@@ -172,19 +172,31 @@ func NewState() (string, error) {
 
 // --- errors ------------------------------------------------------------------
 
-// Error is a non-2xx answer from the service. The specification says an error
-// body is JSON with "error" and an optional "error_description" ([CSC API §10.1]); a body
-// that is not that (an HTML page, an empty body) leaves Code empty and keeps the
-// bytes in Body.
+// Error is an answer from the service that cannot be used: any non-2xx status, and
+// a 2xx pushed authorization response without request_uri (see ErrNoRequestURI).
+// The specification says an error body is JSON with "error" and an optional
+// "error_description" ([CSC API §10.1]); a body that is not that (an HTML page, an
+// empty body) leaves Code empty. Body keeps the answer's bytes.
 type Error struct {
 	Method      string
 	Status      int
 	Code        string
 	Description string
 	Body        []byte
+
+	// cause names what is wrong with a 2xx answer; nil for a non-2xx one.
+	cause error
 }
 
+// Unwrap returns the sentinel that names what is wrong with a 2xx answer, or nil.
+func (e *Error) Unwrap() error { return e.cause }
+
 func (e *Error) Error() string {
+	// A successful status carries no error body: the text states what is missing
+	// and leaves the answer to Body.
+	if errors.Is(e.cause, ErrNoRequestURI) {
+		return fmt.Sprintf("csc: %s answered HTTP %d without request_uri (%d bytes in Body)", e.Method, e.Status, len(e.Body))
+	}
 	if e.Code == "" {
 		return fmt.Sprintf("csc: %s answered HTTP %d (non-JSON body, %d bytes)", e.Method, e.Status, len(e.Body))
 	}
@@ -196,6 +208,11 @@ func (e *Error) Error() string {
 
 // ErrNoAccessToken is returned when a 2xx token response carries no access_token.
 var ErrNoAccessToken = errors.New("csc: token response carries no access_token")
+
+// ErrNoRequestURI is returned when a 2xx pushed authorization response carries no
+// request_uri. The error is also an *Error: its Status is the status the service
+// answered with and its Body is the answer.
+var ErrNoRequestURI = errors.New("csc: pushed authorization response carries no request_uri")
 
 // ErrSignatureCount is returned when signHash returns a different number of
 // signatures than hashes were sent ([CSC API §11.13]: same order, one per hash).
@@ -246,7 +263,7 @@ func (i Info) Supports(method string) bool {
 // every conforming service implements ([CSC API §11.1]).
 func (c *Client) Info(ctx context.Context) (Info, error) {
 	var out Info
-	err := c.postJSON(ctx, "info", c.BaseURI+"/info", "", map[string]any{}, &out)
+	err := c.postJSON(ctx, "info", c.serviceBase()+"/info", "", map[string]any{}, &out)
 	return out, err
 }
 
@@ -379,14 +396,16 @@ func (p PushedAuthorization) ExpiresAt() time.Time {
 // authenticated the way the token endpoint authenticates it (HTTP Basic here).
 func (c *Client) PushedAuthorize(ctx context.Context, r AuthorizationRequest) (PushedAuthorization, error) {
 	var out PushedAuthorization
-	at, err := c.postForm(ctx, "oauth2/pushed_authorize", c.oauthBase()+"/oauth2/pushed_authorize", c.values(r), &out)
+	got, err := c.postForm(ctx, "oauth2/pushed_authorize", c.oauthBase()+"/oauth2/pushed_authorize", c.values(r), &out)
 	if err != nil {
 		return out, err
 	}
 	if out.RequestURI == "" {
-		return out, &Error{Method: "oauth2/pushed_authorize", Status: http.StatusOK, Code: "", Body: []byte("2xx without request_uri")}
+		e := parseError("oauth2/pushed_authorize", got.status, got.body)
+		e.cause = ErrNoRequestURI
+		return out, e
 	}
-	out.IssuedAt = at
+	out.IssuedAt = got.at
 	return out, nil
 }
 
@@ -436,14 +455,14 @@ func (c *Client) Token(ctx context.Context, code, redirectURI, codeVerifier stri
 		v.Set("code_verifier", codeVerifier)
 	}
 	var out TokenResponse
-	at, err := c.postForm(ctx, "oauth2/token", c.oauthBase()+"/oauth2/token", v, &out)
+	got, err := c.postForm(ctx, "oauth2/token", c.oauthBase()+"/oauth2/token", v, &out)
 	if err != nil {
 		return out, err
 	}
 	if out.AccessToken == "" {
 		return out, ErrNoAccessToken
 	}
-	out.IssuedAt = at
+	out.IssuedAt = got.at
 	return out, nil
 }
 
@@ -472,7 +491,7 @@ type CredentialsListResponse struct {
 // CredentialsList calls credentials/list with a service or credential access token.
 func (c *Client) CredentialsList(ctx context.Context, accessToken string, r CredentialsListRequest) (CredentialsListResponse, error) {
 	var out CredentialsListResponse
-	err := c.postJSON(ctx, "credentials/list", c.BaseURI+"/credentials/list", accessToken, r, &out)
+	err := c.postJSON(ctx, "credentials/list", c.serviceBase()+"/credentials/list", accessToken, r, &out)
 	return out, err
 }
 
@@ -554,7 +573,7 @@ func (cr Credential) LeafCertificate() ([]byte, error) {
 // CredentialsInfo calls credentials/info ([CSC API §11.7]).
 func (c *Client) CredentialsInfo(ctx context.Context, accessToken string, r CredentialsInfoRequest) (Credential, error) {
 	var out Credential
-	err := c.postJSON(ctx, "credentials/info", c.BaseURI+"/credentials/info", accessToken, r, &out)
+	err := c.postJSON(ctx, "credentials/info", c.serviceBase()+"/credentials/info", accessToken, r, &out)
 	if err == nil && out.CredentialID == "" {
 		out.CredentialID = r.CredentialID
 	}
@@ -605,17 +624,29 @@ type SignHashResponse struct {
 	ResponseID string   `json:"responseID"`
 }
 
-// Signature returns the i-th signature decoded from Base64 (standard, then
-// base64url as a fallback for providers that answer that way).
+// Signature returns the i-th signature decoded from Base64: the standard alphabet
+// or, for providers that answer that way, the URL-safe one, each with or without
+// padding. A text that mixes the two alphabets or is neither is an error.
 func (r SignHashResponse) Signature(i int) ([]byte, error) {
 	if i < 0 || i >= len(r.Signatures) {
 		return nil, fmt.Errorf("csc: no signature %d in %d", i, len(r.Signatures))
 	}
 	s := strings.TrimSpace(r.Signatures[i])
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b, nil
+	// The two alphabets differ only in the characters for 62 and 63, so a text
+	// without "-" and "_" reads the same in the standard one; a text with them and
+	// with "+" or "/" is refused by the URL-safe one.
+	enc := base64.StdEncoding
+	if strings.ContainsAny(s, "-_") {
+		enc = base64.URLEncoding
 	}
-	return base64.RawURLEncoding.DecodeString(s)
+	if !strings.HasSuffix(s, "=") {
+		enc = enc.WithPadding(base64.NoPadding)
+	}
+	b, err := enc.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("csc: signature %d is not Base64: %w", i, err)
+	}
+	return b, nil
 }
 
 // SignHash calls signatures/signHash with the given access token as Bearer. In
@@ -637,7 +668,7 @@ func (c *Client) SignHash(ctx context.Context, accessToken string, r SignHashReq
 		body.HashAlgorithmOID = r.HashAlgorithmOID
 	}
 	var out SignHashResponse
-	if err := c.postJSON(ctx, "signatures/signHash", c.BaseURI+"/signatures/signHash", accessToken, body, &out); err != nil {
+	if err := c.postJSON(ctx, "signatures/signHash", c.serviceBase()+"/signatures/signHash", accessToken, body, &out); err != nil {
 		return out, err
 	}
 	if r.OperationMode != "A" && len(out.Signatures) != len(r.Hashes) {
@@ -661,11 +692,17 @@ func (c *Client) profile() Profile {
 	return c.Profile
 }
 
+// serviceBase and oauthBase are the addresses the method paths are appended to,
+// without the trailing slashes they may have been configured with.
+func (c *Client) serviceBase() string {
+	return strings.TrimRight(c.BaseURI, "/")
+}
+
 func (c *Client) oauthBase() string {
 	if c.OAuthBase != "" {
-		return strings.TrimSuffix(c.OAuthBase, "/")
+		return strings.TrimRight(c.OAuthBase, "/")
 	}
-	return strings.TrimSuffix(c.BaseURI, "/")
+	return c.serviceBase()
 }
 
 func (c *Client) http() *http.Client {
@@ -699,11 +736,11 @@ func (c *Client) postJSON(ctx context.Context, method, endpoint, bearer string, 
 }
 
 // postForm sends a form body with HTTP Basic client authentication and decodes a
-// 2xx JSON answer into out; it returns the time the answer arrived.
-func (c *Client) postForm(ctx context.Context, method, endpoint string, form url.Values, out any) (time.Time, error) {
+// 2xx JSON answer into out; it returns the answer as it arrived.
+func (c *Client) postForm(ctx context.Context, method, endpoint string, form url.Values, out any) (answer, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return time.Time{}, err
+		return answer{}, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -711,27 +748,34 @@ func (c *Client) postForm(ctx context.Context, method, endpoint string, form url
 	return c.do(method, req, out)
 }
 
-func (c *Client) do(method string, req *http.Request, out any) (time.Time, error) {
+// answer is what the service sent back and when it arrived.
+type answer struct {
+	at     time.Time
+	status int
+	body   []byte
+}
+
+func (c *Client) do(method string, req *http.Request, out any) (answer, error) {
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("csc: %s: %w", method, err)
+		return answer{}, fmt.Errorf("csc: %s: %w", method, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	at := time.Now()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	got := answer{at: time.Now(), status: resp.StatusCode}
+	got.body, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return at, fmt.Errorf("csc: %s: reading the answer: %w", method, err)
+		return got, fmt.Errorf("csc: %s: reading the answer: %w", method, err)
 	}
-	if resp.StatusCode/100 != 2 {
-		return at, parseError(method, resp.StatusCode, raw)
+	if got.status/100 != 2 {
+		return got, parseError(method, got.status, got.body)
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return at, nil
+	if len(bytes.TrimSpace(got.body)) == 0 {
+		return got, nil
 	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return at, fmt.Errorf("csc: %s: the answer is not the JSON the specification defines: %w", method, err)
+	if err := json.Unmarshal(got.body, out); err != nil {
+		return got, fmt.Errorf("csc: %s: the answer is not the JSON the specification defines: %w", method, err)
 	}
-	return at, nil
+	return got, nil
 }
 
 func parseError(method string, status int, raw []byte) *Error {

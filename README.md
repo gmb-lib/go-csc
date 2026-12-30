@@ -95,9 +95,11 @@ integration owes them and none of them is provider-specific:
 ## Errors
 
 A non-2xx answer is a `*csc.Error` with the HTTP status and the specification's `error` /
-`error_description` members when the body is JSON; a body that is not JSON keeps its bytes. Errors
-never carry the client secret, a token or an authorization code. `ErrNoAccessToken` and
-`ErrSignatureCount` name the two answers that are 2xx and still wrong.
+`error_description` members when the body is JSON; `Body` keeps the answer's bytes. Errors never
+carry the client secret, a token or an authorization code. `ErrNoRequestURI`, `ErrNoAccessToken`
+and `ErrSignatureCount` name three answers that are 2xx and still wrong. An `ErrNoRequestURI` error
+is also a `*csc.Error`, with the status the service answered and its answer in `Body`; its text
+does not include the answer.
 
 ## Scope / non-goals
 

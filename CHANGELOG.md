@@ -3,6 +3,15 @@
 All notable changes to this library are recorded here, newest first. Versions are git tags; the
 library follows semantic versioning once it reaches `v1.0.0`.
 
+## v0.3.0
+
+Four fixes at the edges of the protocol. No change is needed to build against this version; read the first point if your code looks at the error of `PushedAuthorize`.
+
+- **A pushed authorisation that succeeds without `request_uri` says so.** The error now matches the new `ErrNoRequestURI` (with `errors.Is`) and is still an `*Error`. Its `Status` is the status the service answered, such as 201, where it was always 200; its `Body` is the service's own answer, where it was a fixed sentence; `Code` and `Description` are filled when the answer carries `error` members. The text of the error no longer says "non-JSON body" and never includes the answer. If you recognised this case by status 200, by the old `Body` or by the text, use `errors.Is(err, csc.ErrNoRequestURI)`. `Error` gained an `Unwrap` method and an unexported field, so an unkeyed `csc.Error{…}` literal no longer compiles.
+- **`SignHashResponse.Signature` reads base64 and base64url, each with or without padding.** Standard Base64 without padding and base64url with padding were refused before. Text that is none of these is still refused, now with no bytes beside the error; the underlying `base64.CorruptInputError` is wrapped, so match it with `errors.As`.
+- **Trailing slashes on `BaseURI` and `OAuthBase` are ignored for every call.** `Info`, `CredentialsList`, `CredentialsInfo` and `SignHash` used to send `//` in the path when `BaseURI` ended in a slash, and more than one slash was not removed anywhere.
+- **The package documentation names `AuthorizeURLClassic`** as the classic entry.
+
 ## v0.2.4
 
 **Requires Go 1.27.5** (was 1.27.4), so a consumer on an older toolchain will not build this version. No source change and no dependency change: every exported symbol, signature and behaviour is as in v0.2.3.
