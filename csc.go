@@ -35,8 +35,8 @@
 //	err = csc.VerifySignature(cert, algo, csc.OIDSHA384, hash, value) // before the value is embedded
 //
 // Nothing here logs, stores or prints a client secret, an access token or an
-// authorization code; errors carry the service's answer and status, never the
-// request that produced them.
+// authorization code; errors carry the service's status and answer, never the
+// request that produced them, and never the answer of a successful token call.
 package csc
 
 import (
@@ -54,6 +54,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gmb-lib/go-csc/internal/anybase64"
 )
 
 // Version is the edition of the CSC API this core is written to.
@@ -172,11 +174,13 @@ func NewState() (string, error) {
 
 // --- errors ------------------------------------------------------------------
 
-// Error is an answer from the service that cannot be used: any non-2xx status, and
-// a 2xx pushed authorization response without request_uri (see ErrNoRequestURI).
-// The specification says an error body is JSON with "error" and an optional
-// "error_description" ([CSC API §10.1]); a body that is not that (an HTML page, an
-// empty body) leaves Code empty. Body keeps the answer's bytes.
+// Error is an answer from the service that cannot be used: any non-2xx status, a
+// 2xx pushed authorization response without request_uri (ErrNoRequestURI), a 2xx
+// answer that is not the expected JSON (ErrNotJSON) and an answer too long to read
+// (ErrAnswerTooLong). The specification says an error body is JSON with "error" and
+// an optional "error_description" ([CSC API §10.1]); a body that is not that (an
+// HTML page, an empty body) leaves Code empty. Body keeps the answer's bytes,
+// except where the sentinels say it is not kept.
 type Error struct {
 	Method      string
 	Status      int
@@ -184,18 +188,20 @@ type Error struct {
 	Description string
 	Body        []byte
 
-	// cause names what is wrong with a 2xx answer; nil for a non-2xx one.
+	// cause and what name a fault that is not the service's own error answer:
+	// cause for errors.Is and errors.As, what for the text. Empty otherwise.
 	cause error
+	what  string
 }
 
-// Unwrap returns the sentinel that names what is wrong with a 2xx answer, or nil.
+// Unwrap returns the sentinel that names what is wrong with the answer, together
+// with the decoding error where there is one, or nil.
 func (e *Error) Unwrap() error { return e.cause }
 
 func (e *Error) Error() string {
-	// A successful status carries no error body: the text states what is missing
-	// and leaves the answer to Body.
-	if errors.Is(e.cause, ErrNoRequestURI) {
-		return fmt.Sprintf("csc: %s answered HTTP %d without request_uri (%d bytes in Body)", e.Method, e.Status, len(e.Body))
+	// Such a text states what is wrong and leaves the answer to Body.
+	if e.what != "" {
+		return fmt.Sprintf("csc: %s answered HTTP %d %s", e.Method, e.Status, e.what)
 	}
 	if e.Code == "" {
 		return fmt.Sprintf("csc: %s answered HTTP %d (non-JSON body, %d bytes)", e.Method, e.Status, len(e.Body))
@@ -213,6 +219,19 @@ var ErrNoAccessToken = errors.New("csc: token response carries no access_token")
 // request_uri. The error is also an *Error: its Status is the status the service
 // answered with and its Body is the answer.
 var ErrNoRequestURI = errors.New("csc: pushed authorization response carries no request_uri")
+
+// ErrNotJSON is returned when a 2xx answer is not the JSON the specification
+// defines, including an empty one where the call has nothing else to report. The
+// error is also an *Error with the status the service answered with. Its Body is
+// the answer and errors.As finds the encoding/json error, except for oauth2/token:
+// that answer may hold a token, so neither is kept.
+var ErrNotJSON = errors.New("csc: the answer is not the JSON the specification defines")
+
+// ErrAnswerTooLong is returned when an answer is longer than the 8 MiB the client
+// reads. The error is also an *Error with the status the service answered with.
+// Its Body is the part that was read, except for a 2xx answer to oauth2/token,
+// which is not kept.
+var ErrAnswerTooLong = errors.New("csc: the answer is longer than the client reads")
 
 // ErrSignatureCount is returned when signHash returns a different number of
 // signatures than hashes were sent ([CSC API §11.13]: same order, one per hash).
@@ -263,7 +282,7 @@ func (i Info) Supports(method string) bool {
 // every conforming service implements ([CSC API §11.1]).
 func (c *Client) Info(ctx context.Context) (Info, error) {
 	var out Info
-	err := c.postJSON(ctx, "info", c.serviceBase()+"/info", "", map[string]any{}, &out)
+	err := c.postJSON(ctx, "info", c.serviceBase()+"/info", "", map[string]any{}, &out, false)
 	return out, err
 }
 
@@ -403,6 +422,7 @@ func (c *Client) PushedAuthorize(ctx context.Context, r AuthorizationRequest) (P
 	if out.RequestURI == "" {
 		e := parseError("oauth2/pushed_authorize", got.status, got.body)
 		e.cause = ErrNoRequestURI
+		e.what = fmt.Sprintf("without request_uri (%d bytes in Body)", len(got.body))
 		return out, e
 	}
 	out.IssuedAt = got.at
@@ -491,7 +511,7 @@ type CredentialsListResponse struct {
 // CredentialsList calls credentials/list with a service or credential access token.
 func (c *Client) CredentialsList(ctx context.Context, accessToken string, r CredentialsListRequest) (CredentialsListResponse, error) {
 	var out CredentialsListResponse
-	err := c.postJSON(ctx, "credentials/list", c.serviceBase()+"/credentials/list", accessToken, r, &out)
+	err := c.postJSON(ctx, "credentials/list", c.serviceBase()+"/credentials/list", accessToken, r, &out, false)
 	return out, err
 }
 
@@ -573,7 +593,7 @@ func (cr Credential) LeafCertificate() ([]byte, error) {
 // CredentialsInfo calls credentials/info ([CSC API §11.7]).
 func (c *Client) CredentialsInfo(ctx context.Context, accessToken string, r CredentialsInfoRequest) (Credential, error) {
 	var out Credential
-	err := c.postJSON(ctx, "credentials/info", c.serviceBase()+"/credentials/info", accessToken, r, &out)
+	err := c.postJSON(ctx, "credentials/info", c.serviceBase()+"/credentials/info", accessToken, r, &out, false)
 	if err == nil && out.CredentialID == "" {
 		out.CredentialID = r.CredentialID
 	}
@@ -626,23 +646,14 @@ type SignHashResponse struct {
 
 // Signature returns the i-th signature decoded from Base64: the standard alphabet
 // or, for providers that answer that way, the URL-safe one, each with or without
-// padding. A text that mixes the two alphabets or is neither is an error.
+// padding. An empty text, one that mixes the two alphabets and one that is neither
+// are errors.
 func (r SignHashResponse) Signature(i int) ([]byte, error) {
 	if i < 0 || i >= len(r.Signatures) {
 		return nil, fmt.Errorf("csc: no signature %d in %d", i, len(r.Signatures))
 	}
 	s := strings.TrimSpace(r.Signatures[i])
-	// The two alphabets differ only in the characters for 62 and 63, so a text
-	// without "-" and "_" reads the same in the standard one; a text with them and
-	// with "+" or "/" is refused by the URL-safe one.
-	enc := base64.StdEncoding
-	if strings.ContainsAny(s, "-_") {
-		enc = base64.URLEncoding
-	}
-	if !strings.HasSuffix(s, "=") {
-		enc = enc.WithPadding(base64.NoPadding)
-	}
-	b, err := enc.DecodeString(s)
+	b, err := anybase64.Decode(s)
 	if err != nil {
 		return nil, fmt.Errorf("csc: signature %d is not Base64: %w", i, err)
 	}
@@ -668,7 +679,9 @@ func (c *Client) SignHash(ctx context.Context, accessToken string, r SignHashReq
 		body.HashAlgorithmOID = r.HashAlgorithmOID
 	}
 	var out SignHashResponse
-	if err := c.postJSON(ctx, "signatures/signHash", c.serviceBase()+"/signatures/signHash", accessToken, body, &out); err != nil {
+	// An empty answer to a synchronous call is told by the count below.
+	counted := r.OperationMode != "A" && len(r.Hashes) > 0
+	if err := c.postJSON(ctx, "signatures/signHash", c.serviceBase()+"/signatures/signHash", accessToken, body, &out, counted); err != nil {
 		return out, err
 	}
 	if r.OperationMode != "A" && len(out.Signatures) != len(r.Hashes) {
@@ -716,8 +729,9 @@ func (c *Client) http() *http.Client {
 }
 
 // postJSON sends a JSON body, with a Bearer token when given, and decodes a 2xx
-// JSON answer into out. A non-2xx answer becomes *Error.
-func (c *Client) postJSON(ctx context.Context, method, endpoint, bearer string, in, out any) error {
+// JSON answer into out. A non-2xx answer becomes *Error, and so does an empty
+// success unless mayBeEmpty says the caller has its own way to tell it.
+func (c *Client) postJSON(ctx context.Context, method, endpoint, bearer string, in, out any, mayBeEmpty bool) error {
 	body, err := json.Marshal(in)
 	if err != nil {
 		return err
@@ -731,7 +745,12 @@ func (c *Client) postJSON(ctx context.Context, method, endpoint, bearer string, 
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	_, err = c.do(method, req, out)
+	got, err := c.do(method, req, out)
+	if err == nil && !mayBeEmpty && len(bytes.TrimSpace(got.body)) == 0 {
+		e := notJSON(method, got, json.Unmarshal(got.body, out))
+		e.what = "with an empty body"
+		return e
+	}
 	return err
 }
 
@@ -748,6 +767,9 @@ func (c *Client) postForm(ctx context.Context, method, endpoint string, form url
 	return c.do(method, req, out)
 }
 
+// maxAnswer is the most of an answer the client reads.
+const maxAnswer = 8 << 20
+
 // answer is what the service sent back and when it arrived.
 type answer struct {
 	at     time.Time
@@ -762,9 +784,17 @@ func (c *Client) do(method string, req *http.Request, out any) (answer, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	got := answer{at: time.Now(), status: resp.StatusCode}
-	got.body, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	// One byte past the limit tells a longer answer from one that ends on it.
+	got.body, err = io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
 	if err != nil {
 		return got, fmt.Errorf("csc: %s: reading the answer: %w", method, err)
+	}
+	if len(got.body) > maxAnswer {
+		e := &Error{Method: method, Status: got.status, cause: ErrAnswerTooLong, what: fmt.Sprintf("with more than %d bytes", maxAnswer)}
+		if !holdsToken(method, got.status) {
+			e.Body = got.body[:maxAnswer]
+		}
+		return got, e
 	}
 	if got.status/100 != 2 {
 		return got, parseError(method, got.status, got.body)
@@ -773,9 +803,30 @@ func (c *Client) do(method string, req *http.Request, out any) (answer, error) {
 		return got, nil
 	}
 	if err := json.Unmarshal(got.body, out); err != nil {
-		return got, fmt.Errorf("csc: %s: the answer is not the JSON the specification defines: %w", method, err)
+		return got, notJSON(method, got, err)
 	}
 	return got, nil
+}
+
+// holdsToken reports whether an answer may hold a token: a success of
+// oauth2/token. An error must keep no part of such an answer.
+func holdsToken(method string, status int) bool {
+	return method == "oauth2/token" && status/100 == 2
+}
+
+// notJSON is the error of a success that cannot be decoded. For oauth2/token the
+// body is not kept, since it may hold a token, and neither is the decoding error,
+// which can quote what it read.
+func notJSON(method string, got answer, err error) *Error {
+	e := &Error{Method: method, Status: got.status, cause: ErrNotJSON}
+	kept := "not kept"
+	if !holdsToken(method, got.status) {
+		e.Body = got.body
+		e.cause = fmt.Errorf("%w: %w", ErrNotJSON, err)
+		kept = "in Body"
+	}
+	e.what = fmt.Sprintf("with a body that is not the JSON the specification defines (%d bytes %s)", len(got.body), kept)
+	return e
 }
 
 func parseError(method string, status int, raw []byte) *Error {

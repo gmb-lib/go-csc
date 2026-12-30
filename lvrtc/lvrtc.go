@@ -43,7 +43,6 @@ package lvrtc
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +51,7 @@ import (
 	"time"
 
 	"github.com/gmb-lib/go-csc"
+	"github.com/gmb-lib/go-csc/internal/anybase64"
 )
 
 // Service base URIs (CSC v2 base, no trailing slash).
@@ -248,8 +248,9 @@ var ErrNotBound = errors.New("lvrtc: the sign token is not bound to these digest
 // Bound checks the guide's rule for the integrator: before signHash, the token's
 // digests, credential and count must be exactly what the person confirmed. It
 // returns nil when the digest_signing entry names credentialID, exactly len(digests)
-// signatures, and every digest (in either Base64 alphabet; the provider echoes the
-// standard one it was sent).
+// signatures, and every digest. The digests are compared as bytes, so either Base64
+// alphabet is read, with or without padding (the provider echoes the padded standard
+// one it was sent).
 func Bound(ds DigestSigning, credentialID string, digests [][]byte) error {
 	if ds.SignIdentityID != credentialID {
 		return fmt.Errorf("%w: sign_identity_id %q, credential %q", ErrNotBound, ds.SignIdentityID, credentialID)
@@ -261,9 +262,8 @@ func Bound(ds DigestSigning, credentialID string, digests [][]byte) error {
 		return fmt.Errorf("%w: %d digests in the token, %d to sign", ErrNotBound, len(ds.Digests), len(digests))
 	}
 	for i, d := range digests {
-		std := base64.StdEncoding.EncodeToString(d)
-		raw := base64.RawURLEncoding.EncodeToString(d)
-		if ds.Digests[i].Value != std && ds.Digests[i].Value != raw {
+		echoed, err := anybase64.Decode(ds.Digests[i].Value)
+		if err != nil || !bytes.Equal(echoed, d) {
 			return fmt.Errorf("%w: digest %d differs", ErrNotBound, i)
 		}
 	}
